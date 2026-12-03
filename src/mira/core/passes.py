@@ -89,11 +89,13 @@ async def _force_submit_review(
     tools: list[dict],
     *,
     hit_hop_cap: bool,
+    instruction: str | None = None,
 ) -> tuple[str, str | None]:
     """Force ``submit_review`` on an existing conversation, retrying prose once."""
     instruction = (
-        "You have reached the tool-call limit. " if hit_hop_cap else ""
-    ) + _FORCED_SUBMIT_PROMPT
+        instruction
+        or ("You have reached the tool-call limit. " if hit_hop_cap else "") + _FORCED_SUBMIT_PROMPT
+    )
     convo = [*conversation, {"role": "user", "content": instruction}]
 
     for attempt in range(2):
@@ -167,6 +169,43 @@ _FORCED_SUBMIT_PROMPT = (
     "could not fetch one more file: if the evidence you already have supports "
     "it, file it with a confidence that reflects the remaining uncertainty."
 )
+
+# The loop ends as soon as the tool budget is spent, or the model only repeats calls
+# already answered, and the submission keeps only findings verified from what was actually read.
+_DUPLICATE_HOPS_TO_STOP = 2
+_VERIFIED_ONLY_SUBMIT = (
+    " No further tool calls will be answered. Call `submit_review` now. File only findings "
+    "that the diff or the file contents and search results already in this conversation "
+    "show directly; drop any finding whose evidence you could not read, including claims "
+    "that something is absent, unused or never called that rest on a search you could not "
+    "complete. An empty comment list is a valid answer."
+)
+_BUDGET_SUBMIT_PROMPT = (
+    "The tool output budget for this review is exhausted." + _VERIFIED_ONLY_SUBMIT
+)
+_DUPLICATE_SUBMIT_PROMPT = (
+    "Your last tool calls repeated calls whose results are already above." + _VERIFIED_ONLY_SUBMIT
+)
+
+
+def _record_tool_budget(
+    executor: object, *, hops: int, ended: str, exhausted_at_hop: int | None
+) -> None:
+    """Append the loop's budget summary to the executor's call log (the audit's ``calls``)."""
+    log = getattr(executor, "call_log", None)
+    if not isinstance(log, list):
+        return
+    log.append(
+        {
+            "tool": "tool_budget",
+            "arg": ended,
+            "hops": hops,
+            "bytes_used": getattr(executor, "bytes_used", None),
+            "budget_bytes": getattr(executor, "budget_bytes", None),
+            "exhausted_at_hop": exhausted_at_hop,
+            "duplicate_calls": getattr(executor, "duplicate_calls", None),
+        }
+    )
 
 
 def _tools_system_suffix(max_hops: int) -> str:
@@ -305,10 +344,15 @@ async def _force_and_finish(
     calls_made: list[dict],
     last_content: str,
     why: str,
+    instruction: str | None = None,
+    exhausted_at_hop: int | None = None,
 ) -> AgenticLoopResult:
     """Force the submission over the transcript, record it, then run the second look."""
     logger.info("Agentic loop forcing submit_review (%s) after %d messages", why, len(convo))
-    raw, error = await _force_submit_review(llm, convo, tools, hit_hop_cap=hit_hop_cap)
+    _record_tool_budget(executor, hops=hops, ended=why, exhausted_at_hop=exhausted_at_hop)
+    raw, error = await _force_submit_review(
+        llm, convo, tools, hit_hop_cap=hit_hop_cap, instruction=instruction
+    )
     if raw:
         convo.append({"role": "assistant", "content": "Submitted review:\n" + raw})
         raw = await _finish_submission(llm, convo, raw, executor, second_look)
@@ -359,6 +403,8 @@ async def agentic_review_loop(
     calls_made: list[dict] = []
     last_content = ""
     investigated = False
+    exhausted_at_hop: int | None = None
+    duplicate_hops = 0
     for hop in range(max_hops):
         try:
             msg = await llm.complete_agentic(convo, tools=tools)
@@ -368,6 +414,9 @@ async def agentic_review_loop(
             if not investigated:
                 # Nothing gathered yet: report it; the caller's single-shot
                 # path is the better recovery than forcing an empty transcript.
+                _record_tool_budget(
+                    executor, hops=hop + 1, ended="hop failed", exhausted_at_hop=None
+                )
                 return AgenticLoopResult(
                     conversation=convo,
                     hops=hop + 1,
@@ -387,6 +436,7 @@ async def agentic_review_loop(
                 calls_made=calls_made,
                 last_content=last_content,
                 why="hop failed",
+                exhausted_at_hop=exhausted_at_hop,
             )
 
         tool_calls = msg.get("tool_calls") or []
@@ -427,6 +477,7 @@ async def agentic_review_loop(
                 calls_made=calls_made,
                 last_content=last_content,
                 why="no tool call",
+                exhausted_at_hop=exhausted_at_hop,
             )
 
         assistant_message = {
@@ -447,6 +498,8 @@ async def agentic_review_loop(
         # submission is handled, so the transcript never carries a dangling
         # tool call (providers reject the next request otherwise).
         submitted: tuple[str, str] | None = None
+        executed = 0
+        dupes_before = getattr(executor, "duplicate_calls", 0)
         for call in tool_calls:
             fn = call.get("function") or {}
             name = fn.get("name") or ""
@@ -462,6 +515,7 @@ async def agentic_review_loop(
 
             calls_made.append({"name": name, "args": args})
             tool_result = await executor.execute(name, args)  # type: ignore[attr-defined]
+            executed += 1
             investigated = True
             convo.append(
                 {
@@ -471,7 +525,17 @@ async def agentic_review_loop(
                 }
             )
 
+        if exhausted_at_hop is None and getattr(executor, "budget_exhausted", False):
+            exhausted_at_hop = hop + 1
+        all_duplicates = executed > 0 and (
+            getattr(executor, "duplicate_calls", 0) - dupes_before == executed
+        )
+        duplicate_hops = duplicate_hops + 1 if all_duplicates else 0
+
         if submitted is not None:
+            _record_tool_budget(
+                executor, hops=hop + 1, ended="submitted", exhausted_at_hop=exhausted_at_hop
+            )
             raw, call_id = submitted
             result = AgenticLoopResult(
                 raw_arguments=raw,
@@ -488,6 +552,27 @@ async def agentic_review_loop(
             result.raw_arguments = await _finish_submission(llm, convo, raw, executor, second_look)
             return result
 
+        stop = None
+        if exhausted_at_hop is not None:
+            stop = ("tool budget exhausted", _BUDGET_SUBMIT_PROMPT)
+        elif duplicate_hops >= _DUPLICATE_HOPS_TO_STOP:
+            stop = ("repeated tool calls", _DUPLICATE_SUBMIT_PROMPT)
+        if stop is not None:
+            return await _force_and_finish(
+                llm,
+                convo,
+                tools,
+                executor,
+                second_look,
+                hops=hop + 1,
+                hit_hop_cap=hop + 1 >= max_hops,
+                calls_made=calls_made,
+                last_content=last_content,
+                why=stop[0],
+                instruction=stop[1],
+                exhausted_at_hop=exhausted_at_hop,
+            )
+
     logger.info("Agentic loop hit %d-hop cap without submit_review; forcing submit", max_hops)
     return await _force_and_finish(
         llm,
@@ -500,6 +585,7 @@ async def agentic_review_loop(
         calls_made=calls_made,
         last_content=last_content,
         why="hop cap",
+        exhausted_at_hop=exhausted_at_hop,
     )
 
 

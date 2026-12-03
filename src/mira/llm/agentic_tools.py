@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import json
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -111,7 +113,9 @@ GREP_REPO_TOOL = {
 _MAX_FILE_BYTES = 12_000  # ~3k tokens of source per read_file window
 _MAX_GREP_HITS = 30
 _MAX_GREP_BYTES_PER_HIT = 240
-_MAX_TOTAL_OUTPUT_BYTES = 80_000  # all tool calls in one review combined
+# All tool calls in one review combined. Raised from 80_000: in a replay of 38 review loops, 13
+# exhausted 80 KB. MIRA_AGENTIC_TOOL_BUDGET_BYTES overrides it (read once, at import).
+_MAX_TOTAL_OUTPUT_BYTES = int(os.environ.get("MIRA_AGENTIC_TOOL_BUDGET_BYTES") or 120_000)
 # Content search fetches each candidate file (a network round-trip on live
 # providers); the ranking below keeps the scanned set relevant, and fetches
 # run concurrently so the cap costs a few seconds, not a few minutes.
@@ -276,6 +280,17 @@ class AgenticToolExecutor:
     # Skip-filtered tree and its pattern-independent ranking, built on first grep.
     _scannable: list[str] | None = field(default=None, repr=False)
     _base_scores: dict[str, int] | None = field(default=None, repr=False)
+    # Identical calls (same tool + normalized args) answered once per review.
+    duplicate_calls: int = 0
+    _seen_calls: set[str] = field(default_factory=set, repr=False)
+
+    @property
+    def budget_bytes(self) -> int:
+        return _MAX_TOTAL_OUTPUT_BYTES
+
+    @property
+    def budget_exhausted(self) -> bool:
+        return self.bytes_used >= _MAX_TOTAL_OUTPUT_BYTES
 
     async def execute(self, name: str, args: dict) -> str:
         """Dispatch a tool call. Returns the tool result as a string.
@@ -286,6 +301,16 @@ class AgenticToolExecutor:
         LLM hop as a `tool` message.
         """
         arg = (args or {}).get("path") or (args or {}).get("pattern") or ""
+        key = _call_key(name, args)
+        if key in self._seen_calls:
+            # The earlier result is already in the transcript; re-sending it costs context, not evidence.
+            self.duplicate_calls += 1
+            self.call_log.append({"tool": name, "arg": arg, "duplicate": True})
+            return (
+                f"[duplicate call: this exact `{name}` call was already answered earlier in this "
+                "conversation; use that result. Nothing was fetched and no budget was spent. Call "
+                "`submit_review` if you have what you need.]"
+            )
         self.call_log.append({"tool": name, "arg": arg})
 
         if self.bytes_used >= _MAX_TOTAL_OUTPUT_BYTES:
@@ -315,6 +340,8 @@ class AgenticToolExecutor:
             return f"[error executing `{name}`: {exc}]"
 
         self.bytes_used += len(result)
+        # Raised errors return above and are not remembered, so a transient failure can be retried.
+        self._seen_calls.add(key)
         return result
 
     async def _fetch_cached(self, path: str) -> str | None:
@@ -467,6 +494,16 @@ class AgenticToolExecutor:
         if len(hits) == _MAX_GREP_HITS:
             prefix += f" showing first {_MAX_GREP_HITS}"
         return prefix + "\n" + "\n".join(hits)
+
+
+def _call_key(name: str, args: dict | None) -> str:
+    """Identity of a tool call: name plus args with empty values dropped and line numbers as ints."""
+    norm: dict[str, object] = {}
+    for k, v in (args or {}).items():
+        if v is None or v == "" or v is False:
+            continue
+        norm[k] = _as_int(v) if k in ("start_line", "end_line") else v
+    return name + " " + json.dumps(norm, sort_keys=True, default=str)
 
 
 def _as_int(value: object) -> int | None:
