@@ -220,3 +220,9 @@ mypy src/mira/ --ignore-missing-imports
 ## License
 
 Apache 2.0. See [LICENSE](LICENSE).
+
+## GigSmart fork
+
+This fork (`gigsmart/mira`) tracks upstream on `gigsmart/main`. CI is `.github/workflows/gigsmart-ci.yml`; upstream's workflows only run in `miracodeai/mira`.
+
+Pushing a tag like `v0.11.1-gs.1` runs the tests and then publishes `ghcr.io/gigsmart/mira:v0.11.1-gs.1` and `ghcr.io/gigsmart/mira:sha-<shortsha>`. The image digest is in the run's job summary.

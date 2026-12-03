@@ -1,0 +1,106 @@
+name: GigSmart CI
+
+# Fork-only pipeline. Upstream's own workflows are disabled in this fork (see
+# the `github.repository` guards in ci.yml, release*.yml, evals.yml and
+# benchmark.yml), so this file is the single source of CI and image publishing.
+#
+#   push / PR to gigsmart/main  -> run tests
+#   tag v*-gs.*                 -> run tests, then build and push the image
+on:
+  push:
+    branches: [gigsmart/main]
+    tags: ["v*-gs.*"]
+  pull_request:
+    branches: [gigsmart/main]
+
+concurrency:
+  group: gigsmart-ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      # The bedrock extra provides boto3, which the bedrock dispatch test needs.
+      - name: Install dependencies
+        run: uv sync --extra dev --extra serve --extra bedrock
+
+      # Same selection as upstream CI. The Postgres tests skip themselves
+      # unless MIRA_TEST_POSTGRES_URL is set; no Postgres service here.
+      - name: Test
+        run: uv run pytest tests/ -v --ignore=tests/evals --ignore=tests/test_integration.py
+
+  image:
+    # Only for release tags; PRs and branch pushes stop after tests.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io with GITHUB_TOKEN
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Tags: the git tag verbatim (v0.11.1-gs.1) and sha-<7 char sha>. No `latest`.
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=ref,event=tag
+            type=sha,prefix=sha-,format=short
+
+      # linux/amd64 only: arm64 would build under QEMU emulation (slow) and the
+      # deployment runs on amd64. Add linux/arm64 plus setup-qemu-action if needed.
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Record image digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### Image pushed"
+            echo
+            echo "- Digest: \`${DIGEST}\`"
+            echo "- Reference: \`${IMAGE}@${DIGEST}\`"
+            echo "- Tags:"
+            while IFS= read -r t; do echo "  - \`${t}\`"; done <<< "${TAGS}"
+          } >> "$GITHUB_STEP_SUMMARY"
