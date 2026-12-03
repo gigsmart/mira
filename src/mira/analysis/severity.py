@@ -66,10 +66,11 @@ def normalize_severity(value: str) -> Severity:
 def classify_severity(comment: ReviewComment) -> ReviewComment:
     """Apply heuristic overrides to a comment's severity.
 
-    - Exploitable vulnerabilities (injection, RCE, etc.) get upgraded to BLOCKER
+    - Exploitable vulnerabilities (injection, RCE, etc.) get upgraded to WARNING
     - Security smells (hardcoded keys, etc.) are capped at WARNING
     - General security issues get upgraded to at least WARNING
     - Pure style issues get downgraded to at most NITPICK
+    - Anything else is capped at WARNING: Mira never posts a BLOCKER
     """
     text = f"{comment.title} {comment.body}".lower()
     is_security = comment.category == "security"
@@ -78,8 +79,9 @@ def classify_severity(comment: ReviewComment) -> ReviewComment:
         p.search(text) for p in _EXPLOITABLE_WORD_PATTERNS
     )
     if is_exploitable:
-        if comment.severity < Severity.BLOCKER:
-            return replace(comment, severity=Severity.BLOCKER)
+        # An exploit keyword raises to WARNING, never to BLOCKER.
+        if comment.severity != Severity.WARNING:
+            return replace(comment, severity=Severity.WARNING)
         return comment
 
     if is_security or any(kw in text for kw in _SECURITY_SMELL_KEYWORDS):
@@ -92,6 +94,9 @@ def classify_severity(comment: ReviewComment) -> ReviewComment:
     ) and comment.severity > Severity.NITPICK:
         return replace(comment, severity=Severity.NITPICK)
 
+    # Final cap: nothing above WARNING is posted.
+    if comment.severity > Severity.WARNING:
+        return replace(comment, severity=Severity.WARNING)
     return comment
 
 

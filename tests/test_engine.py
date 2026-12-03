@@ -1121,10 +1121,10 @@ class TestCheckRunLifecycle:
         details = finish.kwargs["details"]
         assert "2 files reviewed" in details
         assert "3 comments" in details
-        # 1 fixture blocker (eval) + the secrets scanner blocking the
-        # hard-coded API key in the fixture diff, leaving 1 warning.
-        assert "2 blockers" in details
-        assert "1 warning" in details
+        # Nothing is posted above WARNING: the fixture's eval finding and the
+        # secrets scanner's hard-coded API key are both capped, so all 3 are warnings.
+        assert "blocker" not in details
+        assert "3 warnings" in details
 
     @pytest.mark.asyncio
     async def test_review_pr_completes_check_run_with_failure_on_error(

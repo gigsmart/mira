@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from mira.analysis.severity import classify_severity, normalize_severity
 from mira.models import ReviewComment, Severity
 
@@ -48,23 +50,32 @@ class TestClassifySeverity:
             confidence=0.9,
         )
 
-    def test_exploitable_upgrade_to_blocker(self):
+    def test_exploitable_keeps_warning_never_blocker(self):
         comment = self._make_comment(
             Severity.WARNING,
             "security",
             "SQL injection risk",
         )
         result = classify_severity(comment)
-        assert result.severity == Severity.BLOCKER
+        assert result.severity == Severity.WARNING
 
-    def test_exploitable_keyword_upgrade(self):
+    def test_exploitable_keyword_upgrade_to_warning(self):
         comment = self._make_comment(
             Severity.NITPICK,
             "other",
             "xss vulnerability found",
         )
         result = classify_severity(comment)
-        assert result.severity == Severity.BLOCKER
+        assert result.severity == Severity.WARNING
+
+    def test_exploitable_blocker_is_lowered_to_warning(self):
+        comment = self._make_comment(
+            Severity.BLOCKER,
+            "security",
+            "SQL injection risk",
+        )
+        result = classify_severity(comment)
+        assert result.severity == Severity.WARNING
 
     def test_eval_is_exploitable(self):
         comment = self._make_comment(
@@ -74,7 +85,22 @@ class TestClassifySeverity:
             body="eval() allows arbitrary code execution",
         )
         result = classify_severity(comment)
-        assert result.severity == Severity.BLOCKER
+        assert result.severity == Severity.WARNING
+
+    def test_non_security_blocker_is_capped_at_warning(self):
+        comment = self._make_comment(
+            Severity.BLOCKER,
+            "bug",
+            "Null pointer dereference",
+        )
+        result = classify_severity(comment)
+        assert result.severity == Severity.WARNING
+
+    @pytest.mark.parametrize("severity", [Severity.NITPICK, Severity.SUGGESTION])
+    def test_cap_does_not_raise_ordinary_findings(self, severity):
+        comment = self._make_comment(severity, "bug", "Null pointer dereference")
+        result = classify_severity(comment)
+        assert result.severity == severity
 
     def test_security_smell_caps_at_warning(self):
         """Hardcoded keys marked BLOCKER by LLM should be capped to WARNING."""
