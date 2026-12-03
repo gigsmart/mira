@@ -514,6 +514,24 @@ class TestGitLabTreePagination:
         assert paths == ["a.py", "sub/b.py"]
 
     @pytest.mark.asyncio
+    async def test_follows_keyset_link_with_extra_server_params(self):
+        # gitlab.com appends id/page/with_last_commit to the keyset next link. Our own
+        # query parameters must survive, but extra ones are not a changed query.
+        endpoint = "https://gitlab.com/api/v4/projects/grp%2Fproj/repository/tree"
+        next_link = (
+            f"{endpoint}?id=grp%2Fproj&page=2&pagination=keyset&per_page=100"
+            "&recursive=true&ref=main&with_last_commit=false&page_token=next"
+        )
+        page1 = _resp(
+            [{"type": "blob", "path": "a.py"}],
+            headers={"link": f'<{next_link}>; rel="next"'},
+        )
+        page2 = _resp([{"type": "blob", "path": "b.py"}], headers={})
+        with _patch_client([page1, page2]):
+            paths = await GitLabRepoFetcher("tok").repo_tree("grp", "proj", "main")
+        assert paths == ["a.py", "b.py"]
+
+    @pytest.mark.asyncio
     async def test_url_encodes_nested_project(self):
         captured = {}
 

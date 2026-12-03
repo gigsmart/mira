@@ -323,7 +323,10 @@ class GitLabRepoFetcher:
                     ) or target.userinfo:
                         raise IncompleteTreeError("Invalid repository tree pagination target")
                     if (
-                        target.params.remove("page_token") != endpoint.params
+                        # gitlab.com appends id/page/with_last_commit to the keyset link; they
+                        # don't change the listing. Any other change to our query still does.
+                        _without_server_params(target.params.remove("page_token"), endpoint.params)
+                        != endpoint.params
                         or len(target.params.get_list("page_token")) != 1
                         or not target.params["page_token"]
                     ):
@@ -678,6 +681,17 @@ class BitbucketRepoFetcher:
             logger.warning("Tarball fetch failed for %s/%s: %s", owner, repo, exc)
             return None
         return _strip_tarball(blob, max_file_size, f"{owner}/{repo}", indexable_paths)
+
+
+_GITLAB_SERVER_ADDED_PARAMS = ("id", "page", "with_last_commit")
+
+
+def _without_server_params(params: httpx.QueryParams, ours: httpx.QueryParams) -> httpx.QueryParams:
+    """Drop the query parameters GitLab adds to a keyset next link, unless we sent them."""
+    for key in _GITLAB_SERVER_ADDED_PARAMS:
+        if key not in ours:
+            params = params.remove(key)
+    return params
 
 
 def _next_link(link_header: str) -> str | None:
