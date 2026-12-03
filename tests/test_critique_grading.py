@@ -305,3 +305,122 @@ class TestEvidenceWindowEdges:
         )
         out = _hunk_evidence(_comment(line=59), [f])
         assert "+line 59" in out
+
+
+class TestPlausibleDemotion:
+    """A finding kept on a ``plausible`` grade posts as a SUGGESTION."""
+
+    @staticmethod
+    async def _run(monkeypatch, comments, verdicts, audit=None):
+        from mira.llm import provider as provider_mod
+
+        response = json.dumps({"verdicts": verdicts})
+
+        async def fake(self, messages, tools, temperature=None):
+            return response
+
+        monkeypatch.setattr(provider_mod.LLMProvider, "complete_with_tools", fake)
+        return await self_critique(AsyncMock(), comments, audit=audit)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("severity", [Severity.WARNING, Severity.BLOCKER])
+    async def test_kept_plausible_posts_as_suggestion(self, monkeypatch, severity):
+        original = _comment(severity=severity, confidence=0.9, title="maybe")
+        kept = await self._run(
+            monkeypatch,
+            [original],
+            [{"index": 0, "evidence": "plausible", "reason": "depends on callers"}],
+        )
+
+        assert [c.severity for c in kept] == [Severity.SUGGESTION]
+        # Only the severity changes.
+        assert kept[0] == ReviewComment(**{**original.__dict__, "severity": Severity.SUGGESTION})
+
+    @pytest.mark.asyncio
+    async def test_proven_keeps_its_severity_and_is_not_audited_as_demoted(self, monkeypatch):
+        audit: list[dict] = []
+        kept = await self._run(
+            monkeypatch,
+            [_comment(severity=Severity.BLOCKER)],
+            [{"index": 0, "evidence": "proven", "reason": "shown"}],
+            audit,
+        )
+
+        assert [c.severity for c in kept] == [Severity.BLOCKER]
+        assert audit == []
+
+    @pytest.mark.asyncio
+    async def test_demotion_is_audited_with_original_severity(self, monkeypatch):
+        audit: list[dict] = []
+        await self._run(
+            monkeypatch,
+            [_comment(severity=Severity.WARNING, confidence=0.8, line=7, title="maybe")],
+            [{"index": 0, "evidence": "plausible", "reason": "depends on callers"}],
+            audit,
+        )
+
+        assert audit == [
+            {
+                "stage": "self_critique_demoted",
+                "path": "app.py",
+                "line": 7,
+                "title": "maybe",
+                "severity": "WARNING",
+                "category": "bug",
+                "confidence": 0.8,
+                "reason": "plausible: depends on callers",
+            }
+        ]
+
+    @pytest.mark.asyncio
+    async def test_keep_decision_still_uses_original_severity(self, monkeypatch):
+        """Demotion happens after the keep rule: a low-confidence plausible
+        warning is still dropped (not demoted), and a plausible suggestion is
+        still dropped rather than kept."""
+        audit: list[dict] = []
+        kept = await self._run(
+            monkeypatch,
+            [
+                _comment(severity=Severity.WARNING, confidence=0.7, title="low conf"),
+                _comment(severity=Severity.SUGGESTION, confidence=0.95, title="suggestion"),
+            ],
+            [
+                {"index": 0, "evidence": "plausible", "reason": "r0"},
+                {"index": 1, "evidence": "plausible", "reason": "r1"},
+            ],
+            audit,
+        )
+
+        assert kept == []
+        assert {e["stage"] for e in audit} == {"self_critique"}
+
+    @pytest.mark.asyncio
+    async def test_mixed_batch_keeps_order_and_demotes_only_plausible(self, monkeypatch):
+        kept = await self._run(
+            monkeypatch,
+            [
+                _comment(title="a", line=1),
+                _comment(title="b", line=2),
+                _comment(title="c", line=3),
+            ],
+            [
+                {"index": 0, "evidence": "proven", "reason": "x"},
+                {"index": 1, "evidence": "plausible", "reason": "y"},
+                {"index": 2, "evidence": "unsupported", "reason": "z"},
+            ],
+        )
+
+        assert [(c.title, c.severity) for c in kept] == [
+            ("a", Severity.WARNING),
+            ("b", Severity.SUGGESTION),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_demotion_without_audit_list_does_not_raise(self, monkeypatch):
+        kept = await self._run(
+            monkeypatch,
+            [_comment()],
+            [{"index": 0, "evidence": "plausible", "reason": "y"}],
+        )
+
+        assert [c.severity for c in kept] == [Severity.SUGGESTION]

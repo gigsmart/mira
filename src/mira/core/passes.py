@@ -11,7 +11,7 @@ import asyncio
 import json as _json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from mira.analysis.severity import mentions_security
 from mira.config import load_config
@@ -1101,7 +1101,29 @@ async def self_critique(
             "Self-critique dropped [%d] %s:%d (%s) — %s", i, c.path, c.line, evidence, reason[:120]
         )
 
-    return [c for i, c in enumerate(comments) if i in keep_indices]
+    # A finding kept on a `plausible` grade (not proven from the shown code) posts as a SUGGESTION.
+    # The keep decision above still uses the original severity, so nothing kept today is dropped.
+    demoted: dict[int, ReviewComment] = {}
+    for i in sorted(keep_indices):
+        c = comments[i]
+        v = verdict_by_idx.get(i) or {}
+        if v.get("evidence") == "plausible" and c.severity > Severity.SUGGESTION:
+            demoted[i] = replace(c, severity=Severity.SUGGESTION)
+            if audit is not None:
+                audit.append(
+                    {
+                        "stage": "self_critique_demoted",
+                        "path": c.path,
+                        "line": c.line,
+                        "title": c.title,
+                        "severity": c.severity.name,
+                        "category": c.category,
+                        "confidence": c.confidence,
+                        "reason": f"plausible: {v.get('reason', 'no reason')}",
+                    }
+                )
+
+    return [demoted.get(i, c) for i, c in enumerate(comments) if i in keep_indices]
 
 
 async def regenerate_summary(
