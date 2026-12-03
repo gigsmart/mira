@@ -260,6 +260,14 @@ class ReviewConfig(BaseModel):
     # more than catching confident-but-wrong findings.
     self_critique: bool = True
 
+    # Show the critic the file reads and searches the agentic reviewer gathered
+    # for each draft, so findings that depend on other files can be graded
+    # "proven" instead of "plausible". The evidence log is captured either way;
+    # this only controls whether the critic sees it.
+    critic_evidence: bool = False
+    # Per-finding byte cap on the evidence attached to the critic prompt.
+    critic_evidence_max_bytes: int = Field(default=8_192, ge=512, le=65_536)
+
     # Run a dedicated security review pass in parallel with the main review.
     # Uses the security tier (`llm.security_model`, falling back to the
     # review model). The main pass on the review tier still catches deeper

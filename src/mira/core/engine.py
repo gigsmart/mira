@@ -18,6 +18,7 @@ from mira.core.chunker import chunk_files
 from mira.core.context import expand_context
 from mira.core.diff_parser import parse_diff
 from mira.core.ensemble import merge_ensemble_runs
+from mira.core.evidence import EvidenceEntry
 from mira.core.file_filter import filter_files
 from mira.core.noise_filter import drop_already_posted, filter_noise
 from mira.core.passes import (
@@ -1726,6 +1727,8 @@ class ReviewEngine:
             )
             return failure
 
+        evidence_log: list[EvidenceEntry] = []
+
         async def _review_chunk(
             idx: int,
             chunk: ReviewChunk,
@@ -1785,13 +1788,20 @@ class ReviewEngine:
                             repo_tree=list(self._agentic_repo_tree),
                             changed_paths=[f.path for f in filtered],
                         )
-                        loop_result = await agentic_review_loop(
-                            self.llm,
-                            messages,
-                            executor,
-                            max_hops=self.config.review.agentic_max_hops,
-                            second_look=self.config.review.second_look,
-                        )
+                        chunk_evidence: list[EvidenceEntry] = []
+                        try:
+                            loop_result = await agentic_review_loop(
+                                self.llm,
+                                messages,
+                                executor,
+                                max_hops=self.config.review.agentic_max_hops,
+                                second_look=self.config.review.second_look,
+                                evidence_log=chunk_evidence,
+                            )
+                        finally:
+                            for entry in chunk_evidence:
+                                entry.source = f"main:{idx}"
+                            evidence_log.extend(chunk_evidence)
                         if isinstance(loop_result, str):
                             raw_response = loop_result
                         else:
@@ -2069,6 +2079,7 @@ class ReviewEngine:
                 summaries.append(outcome.summary)
 
         security_failures = list(getattr(security_comments, "failures", []) or [])
+        evidence_log.extend(getattr(security_comments, "evidence", []) or [])
         dependency_failures = list(getattr(dependency_comments, "failures", []) or [])
         for failure in security_failures:
             audit.append(
@@ -2150,6 +2161,8 @@ class ReviewEngine:
                     diff_files=critique_files,
                     audit=audit,
                     held_back=held_back,
+                    evidence=evidence_log if self.config.review.critic_evidence else None,
+                    evidence_max_bytes=self.config.review.critic_evidence_max_bytes,
                 )
             except Exception as exc:
                 logger.warning("Self-critique pass failed, keeping original comments: %s", exc)
@@ -2227,6 +2240,7 @@ class ReviewEngine:
             total_chunks=len(chunks),
             security_failures=security_failures,
             dependency_failures=dependency_failures,
+            evidence_log=[e.to_dict() for e in evidence_log],
             audit=audit,
             unverified_findings=held_back,
         )

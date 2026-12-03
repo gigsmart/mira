@@ -497,6 +497,9 @@ class ReviewResult:
     # Draft findings self-critique graded "plausible" but did not post. Shown
     # in the walkthrough only with review.show_unverified_findings.
     unverified_findings: list[ReviewComment] = field(default_factory=list)
+    # Tool results the agentic reviewer gathered (main and security passes), as
+    # EvidenceEntry dicts. Lets a benchmark replay the critic on the same drafts.
+    evidence_log: list[dict] = field(default_factory=list)
 
 
 @dataclass

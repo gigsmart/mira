@@ -15,6 +15,14 @@ from dataclasses import dataclass, field, replace
 
 from mira.analysis.severity import mentions_security
 from mira.config import load_config
+from mira.core.evidence import (
+    DEFAULT_EVIDENCE_MAX_BYTES,
+    EvidenceEntry,
+    coerce_log,
+    record_tool_result,
+    render_evidence_block,
+    select_evidence,
+)
 from mira.dashboard.models_config import llm_config_for
 from mira.exceptions import ResponseParseError, StructuredOutputError
 from mira.llm import create_llm
@@ -54,9 +62,15 @@ class AgenticLoopResult:
 class PassResult(list):
     """List of comments that also carries per-chunk failure metadata."""
 
-    def __init__(self, comments=(), failures: list[ChunkFailure] | None = None) -> None:
+    def __init__(
+        self,
+        comments=(),
+        failures: list[ChunkFailure] | None = None,
+        evidence: list[EvidenceEntry] | None = None,
+    ) -> None:
         super().__init__(comments)
         self.failures: list[ChunkFailure] = list(failures or [])
+        self.evidence: list[EvidenceEntry] = list(evidence or [])
 
 
 def _response_excerpt(text: object, limit: int = 300) -> str:
@@ -373,6 +387,7 @@ async def agentic_review_loop(
     executor: object,
     max_hops: int = DEFAULT_AGENTIC_MAX_HOPS,
     second_look: bool = False,
+    evidence_log: list[EvidenceEntry] | None = None,
 ) -> AgenticLoopResult:
     """Run an agentic tool-use loop until the LLM submits a review.
 
@@ -391,6 +406,9 @@ async def agentic_review_loop(
     With ``second_look`` the submission is followed by one more turn over
     the same transcript asking for the concrete defects the model analysed
     but withheld; its comments are appended to the submission.
+
+    When ``evidence_log`` is given, every tool result is appended to it as an
+    ``EvidenceEntry`` so the critic can later be shown what the reviewer read.
     """
     from mira.llm.agentic_tools import AGENTIC_TOOLS
 
@@ -517,6 +535,8 @@ async def agentic_review_loop(
             tool_result = await executor.execute(name, args)  # type: ignore[attr-defined]
             executed += 1
             investigated = True
+            if evidence_log is not None:
+                record_tool_result(evidence_log, name, args, tool_result)
             convo.append(
                 {
                     "role": "tool",
@@ -701,6 +721,7 @@ async def security_review_pass(
     target_files = narrowed or files
     if not target_files:
         return PassResult()
+    evidence: list[EvidenceEntry] = []
     sec_llm = security_llm or _security_llm(llm)
 
     budget = int(load_config().llm.max_context_tokens * 0.75)
@@ -721,9 +742,10 @@ async def security_review_pass(
             max_hops=max_hops,
             custom_rules=custom_rules,
             learned_rules=learned_rules,
+            evidence_log=evidence,
         )
         single_failures = [outcome.failure] if outcome.failure else []
-        return PassResult(outcome.comments, single_failures)
+        return PassResult(outcome.comments, single_failures, evidence)
 
     logger.info(
         "Security pass: splitting %d files into %d chunks (single-call budget %d tokens)",
@@ -744,6 +766,7 @@ async def security_review_pass(
                 max_hops=max_hops,
                 custom_rules=custom_rules,
                 learned_rules=learned_rules,
+                evidence_log=evidence,
             )
 
     results = await asyncio.gather(*[_bounded(c.files) for c in chunks])
@@ -754,7 +777,7 @@ async def security_review_pass(
         if outcome.failure:
             outcome.failure.chunk_index = index
             failures.append(outcome.failure)
-    return PassResult(comments, failures)
+    return PassResult(comments, failures, evidence)
 
 
 async def _security_scan_once(
@@ -766,6 +789,7 @@ async def _security_scan_once(
     max_hops: int = DEFAULT_AGENTIC_MAX_HOPS,
     custom_rules: list[dict[str, str]] | None = None,
     learned_rules: list[str] | None = None,
+    evidence_log: list[EvidenceEntry] | None = None,
 ) -> _SecurityScanOutcome:
     """Run the security scan on a single chunk of files.
 
@@ -783,9 +807,18 @@ async def _security_scan_once(
     loop_error = ""
     if executor is not None:
         try:
-            result = _agentic_result(
-                await agentic_review_loop(sec_llm, messages, executor, max_hops=max_hops)
-            )
+            scan_evidence: list[EvidenceEntry] = []
+            try:
+                result = _agentic_result(
+                    await agentic_review_loop(
+                        sec_llm, messages, executor, max_hops=max_hops, evidence_log=scan_evidence
+                    )
+                )
+            finally:
+                for entry in scan_evidence:
+                    entry.source = "security"
+                if evidence_log is not None:
+                    evidence_log.extend(scan_evidence)
             raw = result.raw_arguments
             hops = result.hops or None
             loop_error = result.error or ""
@@ -1000,6 +1033,19 @@ async def dependency_review_pass(
 _MAX_HUNK_EVIDENCE_CHARS = 2400
 # Diff lines shown on each side of a comment's cited lines in the critic's evidence.
 _EVIDENCE_CONTEXT_LINES = 20
+# Added to the critic prompt only when at least one draft carries evidence.
+_EVIDENCE_GUIDANCE = (
+    "## Evidence the reviewer gathered\n\n"
+    "Some drafts carry an `Evidence the reviewer gathered` block: file reads and "
+    "searches the reviewer ran, labelled with their source. Code and search "
+    "results there count as shown code: a comment about another file may be "
+    "`proven` from them even though they sit outside the diff. A search labelled "
+    "`truncated`, `result cap hit` or `empty` is incomplete or came back with "
+    "nothing, so it cannot prove that something is absent or never called; grade "
+    "such an absence claim `plausible` unless other shown code establishes it. "
+    "Evidence only helps where it bears on the claim; ignore the rest.\n\n"
+)
+
 # Confidence floor for keeping a warning-or-worse finding the critic graded
 # "plausible" (consistent with the code, not contradicted, but not proven).
 _PLAUSIBLE_MIN_CONF = 0.75
@@ -1084,6 +1130,8 @@ async def self_critique(
     diff_files: list | None = None,
     audit: list[dict] | None = None,
     held_back: list[ReviewComment] | None = None,
+    evidence: list | None = None,
+    evidence_max_bytes: int = DEFAULT_EVIDENCE_MAX_BYTES,
 ) -> list[ReviewComment]:
     """Grade each draft comment's evidence and drop the unsupported ones.
 
@@ -1104,10 +1152,17 @@ async def self_critique(
 
     `indexing_llm`, when passed, is the caller's already-built indexing-tier
     provider; otherwise one is constructed from ``load_config()``.
+
+    `evidence`, when not None, is the reviewer's evidence log (entries or their
+    dicts). Each draft then carries the tool results that bear on it, up to
+    ``evidence_max_bytes``, so a cross-file claim can be graded ``proven``.
+    ``None`` leaves the prompt exactly as it is without the feature.
     """
     if not comments:
         return comments
 
+    evidence_log = coerce_log(evidence) if evidence is not None else None
+    any_evidence = False
     draft_lines = []
     for i, c in enumerate(comments):
         cited = (c.existing_code or "").strip()
@@ -1122,6 +1177,32 @@ async def self_critique(
         hunk = _hunk_evidence(c, diff_files)
         if hunk:
             entry += f"    Diff (window around the cited lines):\n{hunk}\n"
+        if evidence_log is not None:
+            excerpts = select_evidence(
+                c.path,
+                c.line,
+                c.end_line,
+                c.title,
+                c.body or "",
+                evidence_log,
+                evidence_max_bytes,
+            )
+            block = render_evidence_block(excerpts)
+            if block:
+                any_evidence = True
+                entry += block
+            if audit is not None:
+                audit.append(
+                    {
+                        "stage": "critic_evidence",
+                        "path": c.path,
+                        "line": c.line,
+                        "title": c.title,
+                        "source_pass": c.source_pass,
+                        "excerpts": len(excerpts),
+                        "bytes": sum(ex.size for ex in excerpts),
+                    }
+                )
         draft_lines.append(entry)
 
     rules_block = ""
@@ -1161,6 +1242,7 @@ async def self_critique(
         "inferred. Reserve `plausible` for comments whose claimed behaviour "
         "itself, not merely its impact, depends on code you cannot see.\n\n"
         + rules_block
+        + (_EVIDENCE_GUIDANCE if any_evidence else "")
         + "## Draft comments\n\n"
         + "\n".join(draft_lines)
     )
@@ -1216,9 +1298,9 @@ async def self_critique(
         if i in keep_indices:
             continue
         v = verdict_by_idx.get(i)
-        evidence = v.get("evidence", "keep=false") if v else "no-verdict"
+        grade = v.get("evidence", "keep=false") if v else "no-verdict"
         reason = str(v.get("reason", "no reason")) if v else "critic returned no verdict"
-        if held_back is not None and evidence == "plausible":
+        if held_back is not None and grade == "plausible":
             held_back.append(c)
         if audit is not None:
             audit.append(
@@ -1230,11 +1312,11 @@ async def self_critique(
                     "severity": c.severity.name,
                     "category": c.category,
                     "confidence": c.confidence,
-                    "reason": f"{evidence}: {reason}",
+                    "reason": f"{grade}: {reason}",
                 }
             )
         logger.info(
-            "Self-critique dropped [%d] %s:%d (%s) — %s", i, c.path, c.line, evidence, reason[:120]
+            "Self-critique dropped [%d] %s:%d (%s) — %s", i, c.path, c.line, grade, reason[:120]
         )
 
     # A finding kept on a `plausible` grade (not proven from the shown code) posts as a SUGGESTION.

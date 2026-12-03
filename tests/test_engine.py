@@ -3226,3 +3226,69 @@ class TestSecurityPassReceivesRules:
 
         assert seen["custom_rules"] is None
         assert seen["learned_rules"] is None
+
+
+class TestCriticReceivesEvidence:
+    """The engine hands the agentic evidence log to the critic only when the setting is on."""
+
+    async def _run(self, mock_llm, mock_provider, monkeypatch, **review_cfg):
+        from mira.core.evidence import EvidenceEntry
+        from mira.core.passes import PassResult
+
+        entry = EvidenceEntry(tool="grep_repo", args={"pattern": "foo"}, output="a.py:1: foo")
+        draft = ReviewComment(
+            path="src/a.ts",
+            line=1,
+            end_line=None,
+            severity=Severity.BLOCKER,
+            category="security",
+            title="`foo` is unchecked",
+            body="Injection via the `foo` call allows attackers to run arbitrary commands.",
+            confidence=0.99,
+        )
+        monkeypatch.setattr(
+            engine_mod.IndexStore, "open", MagicMock(return_value=MagicMock(spec=[]))
+        )
+
+        async def _security(*args, **kwargs):
+            return PassResult([draft], evidence=[entry])
+
+        seen: dict = {}
+
+        async def _critic(llm, comments, **kwargs):
+            seen.update(kwargs)
+            return comments
+
+        monkeypatch.setattr(engine_mod, "security_review_pass", _security)
+        monkeypatch.setattr(engine_mod, "self_critique", _critic)
+        config = MiraConfig()
+        for key, value in review_cfg.items():
+            setattr(config.review, key, value)
+        engine = ReviewEngine(config=config, llm=mock_llm, provider=mock_provider)
+        result = await engine.review_pr("https://github.com/test/repo/pull/1")
+        return seen, result
+
+    @pytest.mark.asyncio
+    async def test_enabled_passes_the_log_and_cap(
+        self, mock_llm: LLMProvider, mock_provider: AsyncMock, monkeypatch
+    ):
+        seen, result = await self._run(
+            mock_llm,
+            mock_provider,
+            monkeypatch,
+            critic_evidence=True,
+            critic_evidence_max_bytes=4096,
+        )
+
+        assert [e.tool for e in seen["evidence"]] == ["grep_repo"]
+        assert seen["evidence_max_bytes"] == 4096
+        assert [e["tool"] for e in result.evidence_log] == ["grep_repo"]
+
+    @pytest.mark.asyncio
+    async def test_disabled_withholds_the_log_but_still_captures_it(
+        self, mock_llm: LLMProvider, mock_provider: AsyncMock, monkeypatch
+    ):
+        seen, result = await self._run(mock_llm, mock_provider, monkeypatch)
+
+        assert seen["evidence"] is None
+        assert [e["tool"] for e in result.evidence_log] == ["grep_repo"]
