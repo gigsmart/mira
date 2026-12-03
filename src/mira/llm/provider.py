@@ -8,7 +8,9 @@ other OpenAI-compatible endpoint works off the portable default, no entry needed
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import time
 from typing import ClassVar
 
@@ -23,6 +25,22 @@ from mira.llm.prompt_cache import apply_cache_control, caching_enabled
 from mira.llm.utils import _ensure_json_hint
 
 logger = logging.getLogger(__name__)
+
+_ROUTING_ENV = "MIRA_OPENROUTER_PROVIDER"
+
+
+def _provider_routing() -> dict | None:
+    """OpenRouter `provider` preferences from MIRA_OPENROUTER_PROVIDER (a JSON object); unset sends nothing."""
+    raw = os.environ.get(_ROUTING_ENV, "").strip()
+    if not raw:
+        return None
+    try:
+        routing = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"{_ROUTING_ENV} is not valid JSON: {exc}") from exc
+    if not isinstance(routing, dict):
+        raise ValueError(f"{_ROUTING_ENV} must be a JSON object")
+    return routing
 
 
 class LLMProvider(OpenAICompatibleProvider):
@@ -42,6 +60,10 @@ class LLMProvider(OpenAICompatibleProvider):
         """Add Anthropic cache breakpoints when this endpoint and model support them."""
         if caching_enabled(self.config, self.profile, body["model"]):
             apply_cache_control(body, conversation=conversation)
+        # Every chat request (plain, tool, agentic, indexing) passes through here.
+        routing = _provider_routing()
+        if routing:
+            body["provider"] = routing
 
     async def _call_llm(
         self,
