@@ -124,6 +124,23 @@ def get_security_model(
     return get_review_model(config, db_review_model)
 
 
+def get_enforcement_model(
+    config: LLMConfig,
+    db_value: str | None = None,
+    db_review_model: str | None = None,
+) -> str:
+    """Resolve the enforced-rules fact-check model: DB → config.enforcement_model → review tier.
+
+    Like the security pass it never falls back to ``indexing_model``: a verdict
+    that can drop a finding should not silently run on the cheapest tier.
+    """
+    if db_value:
+        return db_value
+    if config.enforcement_model:
+        return config.enforcement_model
+    return get_review_model(config, db_review_model)
+
+
 # Thinking effort used when neither the dashboard nor mira.yaml sets one. The
 # published benchmark ran with it; "off" has to be chosen explicitly.
 DEFAULT_REVIEW_REASONING_EFFORT = "medium"
@@ -160,6 +177,9 @@ def llm_config_for(purpose: str, base: LLMConfig) -> LLMConfig:
         if _app_db is not None:
             if purpose == "indexing":
                 db_model = _app_db.get_setting("indexing_model")
+            elif purpose == "enforcement":
+                db_model = _app_db.get_setting("enforcement_model")
+                db_review = _app_db.get_setting("review_model")
             elif purpose == "review":
                 db_model = _app_db.get_setting("review_model")
                 db_thinking = _app_db.get_setting("review_thinking_mode")
@@ -181,6 +201,10 @@ def llm_config_for(purpose: str, base: LLMConfig) -> LLMConfig:
         resolved = get_security_model(base, db_model, db_review)
         config_model = base.security_model or base.review_model
         thinking_mode = get_review_thinking_mode(base, db_thinking)
+    elif purpose == "enforcement":
+        # A short yes/no fact check: reasoning stays off (thinking_mode None).
+        resolved = get_enforcement_model(base, db_model, db_review)
+        config_model = base.enforcement_model or base.review_model
     elif purpose == "review":
         resolved = get_review_model(base, db_model)
         config_model = base.review_model

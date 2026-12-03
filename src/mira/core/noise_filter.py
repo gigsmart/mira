@@ -117,6 +117,7 @@ def filter_noise(
     comments: list[ReviewComment],
     config: FilterConfig,
     review_round: int = 1,
+    apply_cap: bool = True,
 ) -> list[ReviewComment]:
     """Apply the full noise filtering pipeline.
 
@@ -134,6 +135,10 @@ def filter_noise(
     converges quickly across follow-up pushes — the principle being
     "round 1 sets the bar; later rounds only flag new high-confidence
     findings, typically bugs the team introduced while applying fixes."
+
+    ``apply_cap=False`` skips step 5 so the caller can apply it later with
+    ``apply_comment_cap`` (the engine does, after enforced rules have removed
+    findings that must not use up a slot).
     """
     confidence_floor = config.confidence_threshold
     min_severity = Severity.from_str(config.min_severity)
@@ -157,10 +162,17 @@ def filter_noise(
     result.sort(key=lambda c: (c.severity, c.confidence), reverse=True)
     result = _deduplicate(result)
 
-    # Split: blockers + warnings always post; suggestions + nitpicks share
-    # the cap so they can't drown out real findings.
-    urgent = [c for c in result if c.severity >= Severity.WARNING]
-    low_priority = [c for c in result if c.severity < Severity.WARNING]
+    return apply_comment_cap(result, config) if apply_cap else result
+
+
+def apply_comment_cap(comments: list[ReviewComment], config: FilterConfig) -> list[ReviewComment]:
+    """Cap suggestions and nitpicks at ``max_comments``; blockers and warnings always post.
+
+    Keeps the incoming order within each group, so a list sorted by severity and
+    confidence keeps its best low-priority findings.
+    """
+    urgent = [c for c in comments if c.severity >= Severity.WARNING]
+    low_priority = [c for c in comments if c.severity < Severity.WARNING]
     return urgent + low_priority[: config.max_comments]
 
 

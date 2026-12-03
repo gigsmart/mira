@@ -143,6 +143,64 @@ class ReviewComment:
     source_pass: str = "main"
 
 
+@dataclass
+class EnforcedFiring:
+    """One enforced rule acting on one finding (suppressed or capped)."""
+
+    path: str
+    line: int
+    title: str
+    rule_id: str
+    action: str  # "drop" | "cap_suggestion"
+    check: str  # "pattern" | "llm"
+    reason: str = ""
+    severity_before: str = ""
+    severity_after: str | None = None
+
+
+_FOOTER_MAX_ITEMS = 10
+
+
+def _one_line(text: str, limit: int = 120) -> str:
+    flat = " ".join((text or "").split()).replace("`", "'")
+    return flat if len(flat) <= limit else flat[: limit - 1] + "\u2026"
+
+
+def render_enforcement_footer(firings: list[EnforcedFiring] | None) -> str:
+    """Markdown footer listing findings the repo's enforced rules suppressed or capped.
+
+    Empty when nothing fired. Each line names the finding and the rule id so a
+    reviewer can see what was held back and why.
+    """
+    if not firings:
+        return ""
+    dropped = [f for f in firings if f.action == "drop"]
+    capped = [f for f in firings if f.action != "drop"]
+    counts = []
+    if dropped:
+        counts.append(f"{len(dropped)} suppressed")
+    if capped:
+        counts.append(f"{len(capped)} capped to suggestion")
+    lines = [
+        "<details>",
+        f"<summary><b>Enforced rules</b> \u2014 {', '.join(counts)}</summary>",
+        "",
+        "_Findings removed or downgraded before posting by this repository's "
+        "`enforced_rules` (`.mira.yaml`)._",
+        "",
+    ]
+    for f in firings[:_FOOTER_MAX_ITEMS]:
+        verb = "suppressed" if f.action == "drop" else "capped to suggestion"
+        lines.append(
+            f"- `{f.path}:{f.line}` \u2014 {_one_line(f.title)} \u2014 {verb} by `{f.rule_id}`"
+        )
+    if len(firings) > _FOOTER_MAX_ITEMS:
+        lines.append(f"- _\u2026and {len(firings) - _FOOTER_MAX_ITEMS} more_")
+    lines.append("")
+    lines.append("</details>")
+    return "\n".join(lines)
+
+
 def _format_stats_breakdown(stats: dict[Severity, int]) -> str:
     """Format severity counts as a parenthetical breakdown, e.g. ' (1 blocker, 2 warnings)'."""
     labels = {
@@ -230,6 +288,7 @@ class WalkthroughResult:
         failed_chunks: list[ChunkFailure] | None = None,
         total_chunks: int = 0,
         security_failures: list[ChunkFailure] | None = None,
+        enforced_findings: list[EnforcedFiring] | None = None,
     ) -> str:
         """Render as a markdown PR comment.
 
@@ -400,6 +459,10 @@ class WalkthroughResult:
                 parts.append("")
                 parts.append(f"*{separator.join(stats_parts)}*")
 
+        if enforced_findings and not in_progress:
+            parts.append("")
+            parts.append(render_enforcement_footer(enforced_findings))
+
         if skipped_paths and not in_progress:
             total = len(total_paths) if total_paths else (reviewed_files + len(skipped_paths))
             shown_count = min(8, len(skipped_paths))
@@ -500,6 +563,8 @@ class ReviewResult:
     # Tool results the agentic reviewer gathered (main and security passes), as
     # EvidenceEntry dicts. Lets a benchmark replay the critic on the same drafts.
     evidence_log: list[dict] = field(default_factory=list)
+    # Findings the repo's enforced rules suppressed or capped before posting.
+    enforced_findings: list[EnforcedFiring] = field(default_factory=list)
 
 
 @dataclass

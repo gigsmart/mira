@@ -17,10 +17,11 @@ from mira.config import MiraConfig
 from mira.core.chunker import chunk_files
 from mira.core.context import expand_context
 from mira.core.diff_parser import parse_diff
+from mira.core.enforced_rules import enforce_rules, enforcement_llm_factory, parse_enforced_rules
 from mira.core.ensemble import merge_ensemble_runs
 from mira.core.evidence import EvidenceEntry
 from mira.core.file_filter import filter_files
-from mira.core.noise_filter import drop_already_posted, filter_noise
+from mira.core.noise_filter import apply_comment_cap, drop_already_posted, filter_noise
 from mira.core.passes import (
     agentic_review_loop,
     cap_review_summary,
@@ -51,6 +52,7 @@ from mira.models import (
     PR_SUMMARY_START,
     WALKTHROUGH_MARKER,
     ChunkFailure,
+    EnforcedFiring,
     FileChangeType,
     KeyIssue,
     OverlapFinding,
@@ -538,11 +540,14 @@ class ReviewEngine:
         dry_run: bool = False,
         indexing_llm: LLMProviderProtocol | None = None,
         security_llm: LLMProviderProtocol | None = None,
+        enforcement_llm: LLMProviderProtocol | None = None,
     ) -> None:
         self.config = config
         self.llm = llm
         self.indexing_llm = indexing_llm or llm
         self.security_llm = security_llm or llm
+        # None: built lazily, only if an `llm` enforced rule needs a fact check.
+        self.enforcement_llm = enforcement_llm
         self.provider = provider
         self.bot_name = bot_name
         self.dry_run = dry_run
@@ -1171,6 +1176,7 @@ class ReviewEngine:
                         failed_chunks=result.failed_chunks or None,
                         total_chunks=result.total_chunks,
                         security_failures=result.security_failures or None,
+                        enforced_findings=result.enforced_findings or None,
                         failure_notice=(
                             self._format_chunk_failure_notice(result.failed_chunks)
                             if all_chunks_failed
@@ -2121,10 +2127,14 @@ class ReviewEngine:
 
         all_comments = [classify_severity(c) for c in all_comments]
 
+        # With enforced rules configured the comment cap waits until the rules
+        # have run, so a finding they suppress never uses up a slot.
+        enforced_rules = parse_enforced_rules(self.config.enforced_rules)
         final_comments = filter_noise(
             all_comments,
             self.config.filter,
             review_round=review_round,
+            apply_cap=not enforced_rules,
         )
         _audit_stage(audit, "noise_filter", all_comments, final_comments)
 
@@ -2144,13 +2154,13 @@ class ReviewEngine:
         # filter can't, since confidence scores are LLM-generated too. Pass
         # the team's documented preferences so the critic doesn't strip
         # findings that enforce them as "style nits".
+        # A dependency finding can land on a manifest that lost the size
+        # cull and so isn't in `filtered`. The critic grades on the hunk
+        # covering a comment; with no hunk it reads as "unsupported" and
+        # drops the finding. Add those manifests back as evidence only.
+        _selected = {f.path for f in filtered}
+        critique_files = filtered + [f for f in manifest_candidates if f.path not in _selected]
         if final_comments and self.config.review.self_critique:
-            # A dependency finding can land on a manifest that lost the size
-            # cull and so isn't in `filtered`. The critic grades on the hunk
-            # covering a comment; with no hunk it reads as "unsupported" and
-            # drops the finding. Add those manifests back as evidence only.
-            _selected = {f.path for f in filtered}
-            critique_files = filtered + [f for f in manifest_candidates if f.path not in _selected]
             try:
                 final_comments = await self_critique(
                     self.llm,
@@ -2166,6 +2176,29 @@ class ReviewEngine:
                 )
             except Exception as exc:
                 logger.warning("Self-critique pass failed, keeping original comments: %s", exc)
+
+        # Enforced rules: repo-declared facts, applied to main and security
+        # findings alike, after the critic and before anything is posted.
+        enforced_findings: list[EnforcedFiring] = []
+        if enforced_rules:
+            if final_comments:
+                try:
+                    enforcement = await enforce_rules(
+                        final_comments,
+                        enforced_rules,
+                        get_llm=lambda: (
+                            self.enforcement_llm
+                            or enforcement_llm_factory(self.llm, self.config.llm)()
+                        ),
+                        diff_files=critique_files,
+                        evidence=evidence_log,
+                        audit=audit,
+                    )
+                    final_comments = enforcement.kept
+                    enforced_findings = enforcement.firings
+                except Exception as exc:
+                    logger.warning("Enforced rules failed, keeping all comments: %s", exc)
+            final_comments = apply_comment_cap(final_comments, self.config.filter)
 
         all_key_issues = _drop_orphan_key_issues(all_key_issues, final_comments)
 
@@ -2243,4 +2276,5 @@ class ReviewEngine:
             evidence_log=[e.to_dict() for e in evidence_log],
             audit=audit,
             unverified_findings=held_back,
+            enforced_findings=enforced_findings,
         )

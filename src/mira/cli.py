@@ -15,7 +15,7 @@ from mira.config import load_config
 from mira.core.engine import ReviewEngine
 from mira.exceptions import MiraError
 from mira.llm import create_llm
-from mira.models import ReviewResult, Severity
+from mira.models import ReviewResult, Severity, render_enforcement_footer
 
 
 def _format_text(result: ReviewResult) -> str:
@@ -37,13 +37,17 @@ def _format_text(result: ReviewResult) -> str:
         lines.append("")
 
     if result.walkthrough:
-        lines.append(result.walkthrough.to_markdown())
+        lines.append(result.walkthrough.to_markdown(enforced_findings=result.enforced_findings))
         lines.append("")
         lines.append("---")
         lines.append("")
 
     if result.summary:
         lines.append(result.summary)
+        lines.append("")
+
+    if not result.walkthrough and getattr(result, "enforced_findings", None):
+        lines.append(render_enforcement_footer(result.enforced_findings))
         lines.append("")
 
     if not result.comments:

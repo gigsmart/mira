@@ -45,6 +45,10 @@ class LLMConfig(BaseModel):
     # the security sweep is the highest-stakes pass and must not silently
     # downgrade to the indexing tier.
     security_model: str | None = None
+    # Optional model for the enforced-rules fact check (`enforced_rules` with
+    # `check: llm`). Falls back to the review model. The call always runs with
+    # reasoning off and a small output cap.
+    enforcement_model: str | None = None
     # Extended-thinking effort for reviews ("off"/"low"/"medium"/"high"/"xhigh"/"max").
     # `review_reasoning_effort` is the mira.yaml-level setting; unset means the
     # product default, "medium", which is what the published benchmark ran with,
@@ -387,6 +391,11 @@ class MiraConfig(BaseModel):
     index: IndexConfig = Field(default_factory=IndexConfig)
     provider: ProviderConfig = Field(default_factory=ProviderConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
+    # Structured fact rules applied to each finding after the critic and before
+    # posting; see `mira.core.enforced_rules`. Entries stay raw here and are
+    # validated one by one at review time, so one malformed rule is skipped and
+    # logged without failing config loading for the rest.
+    enforced_rules: list[Any] = Field(default_factory=list)
 
 
 def find_config_file(start_dir: Path | None = None) -> Path | None:
