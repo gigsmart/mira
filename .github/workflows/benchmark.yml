@@ -12,6 +12,7 @@ permissions:
 
 jobs:
   benchmark:
+    if: github.repository == 'miracodeai/mira' # upstream only; the fork uses gigsmart-ci.yml
     runs-on: ubuntu-latest
     environment: production
     steps:

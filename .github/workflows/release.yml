@@ -14,6 +14,7 @@ env:
 jobs:
   # Gate: the stable eval suite (excludes the noisy benchmark scorecard).
   evals:
+    if: github.repository == 'miracodeai/mira' # upstream only; the fork uses gigsmart-ci.yml
     uses: ./.github/workflows/evals.yml
     secrets: inherit
     # A called workflow may only use permissions its caller grants; the
@@ -23,6 +24,7 @@ jobs:
       pull-requests: read
 
   build-and-push:
+    if: github.repository == 'miracodeai/mira' # upstream only; the fork uses gigsmart-ci.yml
     needs: evals # ← only builds/pushes if the eval gate is green
     runs-on: ubuntu-latest
     permissions:

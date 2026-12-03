@@ -23,6 +23,7 @@ permissions:
 
 jobs:
   evals:
+    if: github.repository == 'miracodeai/mira' # upstream only; the fork uses gigsmart-ci.yml
     runs-on: ubuntu-latest
     # The `production` environment (required reviewers) scopes the
     # OPENROUTER_API_KEY secret behind an explicit human approval, so a
