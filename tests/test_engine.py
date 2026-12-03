@@ -3174,3 +3174,55 @@ class TestAgenticSecurityPass(TestAgenticToolsOnIndexedRepos):
         main_llm.complete_with_tools.assert_called_once()
         assert len(out) == 1
         assert out[0].source_pass == "security"
+
+
+class TestSecurityPassReceivesRules:
+    """The engine hands the repo's review context and learned rules to the security pass."""
+
+    @pytest.mark.asyncio
+    async def test_rules_loaded_for_the_repo_are_passed_to_security_review_pass(
+        self, mock_llm: LLMProvider, mock_provider: AsyncMock, monkeypatch
+    ):
+        store = MagicMock()
+        store.get_learned_rules_text.return_value = ["learned: prefer small diffs"]
+        store.list_review_context.return_value = [
+            SimpleNamespace(title="Repo facts", content="zod 4 rejects Infinity")
+        ]
+        monkeypatch.setattr(engine_mod.IndexStore, "open", MagicMock(return_value=store))
+        seen: dict = {}
+
+        async def _spy(*args, **kwargs):
+            seen.update(kwargs)
+            return []
+
+        monkeypatch.setattr(engine_mod, "security_review_pass", _spy)
+
+        engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
+        await engine.review_pr("https://github.com/test/repo/pull/1")
+
+        assert seen["custom_rules"] == [
+            {"title": "Repo facts", "content": "zod 4 rejects Infinity"}
+        ]
+        assert seen["learned_rules"] == ["learned: prefer small diffs"]
+
+    @pytest.mark.asyncio
+    async def test_no_rules_passes_none(
+        self, mock_llm: LLMProvider, mock_provider: AsyncMock, monkeypatch
+    ):
+        store = MagicMock()
+        store.get_learned_rules_text.return_value = []
+        store.list_review_context.return_value = []
+        monkeypatch.setattr(engine_mod.IndexStore, "open", MagicMock(return_value=store))
+        seen: dict = {}
+
+        async def _spy(*args, **kwargs):
+            seen.update(kwargs)
+            return []
+
+        monkeypatch.setattr(engine_mod, "security_review_pass", _spy)
+
+        engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
+        await engine.review_pr("https://github.com/test/repo/pull/1")
+
+        assert seen["custom_rules"] is None
+        assert seen["learned_rules"] is None

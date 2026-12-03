@@ -628,6 +628,46 @@ def _chunk_failure(
     )
 
 
+def _with_security_rules(
+    messages: list[dict],
+    custom_rules: list[dict[str, str]] | None,
+    learned_rules: list[str] | None,
+) -> list[dict]:
+    """Add the repo rules the main prompt already gets to the security prompt.
+
+    The security prompt was built from the files and PR title only, so repo facts never reach it.
+    The block is appended to the last system message (the per-request part after the cache
+    boundary), so the stable prefix and its cache breakpoint are unchanged.
+    """
+    parts: list[str] = []
+    for r in custom_rules or []:
+        title = (r.get("title") or "").strip()
+        content = (r.get("content") or "").strip()
+        if content:
+            parts.append(f"### {title}\n{content}" if title else content)
+    block = ""
+    if parts:
+        block += (
+            "## Repository Rules\n\nVerified facts and conventions for this repository. "
+            "Do not contradict them from memory.\n\n" + "\n\n".join(parts) + "\n"
+        )
+    if learned_rules:
+        block += (
+            "\n## Team Preferences (Learned from Feedback)\n\n"
+            + "\n".join(f"- {t}" for t in learned_rules)
+            + "\n"
+        )
+    if not block:
+        return messages
+    out = [dict(m) for m in messages]
+    for m in reversed(out):
+        if m.get("role") == "system" and isinstance(m.get("content"), str):
+            m["content"] = m["content"].rstrip() + "\n\n" + block
+            return out
+    out.insert(0, {"role": "system", "content": block})
+    return out
+
+
 async def security_review_pass(
     llm: LLMProviderProtocol,
     files: list,
@@ -636,6 +676,8 @@ async def security_review_pass(
     security_llm: LLMProviderProtocol | None = None,
     agentic_executor_factory: Callable[[], object] | None = None,
     max_hops: int = DEFAULT_AGENTIC_MAX_HOPS,
+    custom_rules: list[dict[str, str]] | None = None,
+    learned_rules: list[str] | None = None,
 ) -> PassResult:
     """Dedicated security review on the security tier (``security_model`` → review model).
 
@@ -677,6 +719,8 @@ async def security_review_pass(
             pr_title,
             executor=agentic_executor_factory() if agentic_executor_factory else None,
             max_hops=max_hops,
+            custom_rules=custom_rules,
+            learned_rules=learned_rules,
         )
         single_failures = [outcome.failure] if outcome.failure else []
         return PassResult(outcome.comments, single_failures)
@@ -698,6 +742,8 @@ async def security_review_pass(
                 pr_title,
                 executor=agentic_executor_factory() if agentic_executor_factory else None,
                 max_hops=max_hops,
+                custom_rules=custom_rules,
+                learned_rules=learned_rules,
             )
 
     results = await asyncio.gather(*[_bounded(c.files) for c in chunks])
@@ -718,6 +764,8 @@ async def _security_scan_once(
     pr_title: str,
     executor: object | None = None,
     max_hops: int = DEFAULT_AGENTIC_MAX_HOPS,
+    custom_rules: list[dict[str, str]] | None = None,
+    learned_rules: list[str] | None = None,
 ) -> _SecurityScanOutcome:
     """Run the security scan on a single chunk of files.
 
@@ -727,7 +775,9 @@ async def _security_scan_once(
     ``fallback_llm``. A total failure is returned as metadata so the main
     review can surface a security-incomplete notice without failing itself.
     """
-    messages = build_security_review_prompt(files=files, pr_title=pr_title)
+    messages = _with_security_rules(
+        build_security_review_prompt(files=files, pr_title=pr_title), custom_rules, learned_rules
+    )
     raw = ""
     hops: int | None = None
     loop_error = ""

@@ -1970,6 +1970,8 @@ class ReviewEngine:
                 security_llm=self.security_llm,
                 agentic_executor_factory=_security_executor_factory,
                 max_hops=self.config.review.agentic_max_hops,
+                custom_rules=custom_rules or None,
+                learned_rules=learned_rules or None,
             )
             if self.config.review.security_pass
             else _asyncio.sleep(0, result=[])
