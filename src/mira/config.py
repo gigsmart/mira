@@ -463,6 +463,7 @@ def load_config(
     overrides: dict[str, Any] | None = None,
     *,
     trust_execution_settings: bool = False,
+    repo_overlay: dict[str, Any] | None = None,
 ) -> MiraConfig:
     """Load config, layering global defaults → per-repo `.mira.yaml` → overrides.
 
@@ -473,7 +474,13 @@ def load_config(
          (Settings page). Optional — falls through cleanly if no DB is
          available (CLI usage, tests, etc.).
       4. Per-repo `.mira.yaml` (auto-discovered by walking up from cwd, OR
-         the explicit `config_path` if passed).
+         the explicit `config_path` if passed). In serve mode the reviewed
+         repo's own file, fetched at the MR/PR head commit by
+         `fetch_repo_config_overlay`, is passed as `repo_overlay` and merged
+         at this same layer, after the local file. A `repo_overlay` is always
+         untrusted: deployment-only settings (LLM provider/codex execution
+         keys, command authorization) are stripped, so a repository can never
+         override them, exactly like a local `.mira.yaml`.
       5. Caller-supplied `overrides` dict.
       6. `DATABASE_URL` / `MIRA_MODEL` env-var fallbacks.
     """
@@ -507,6 +514,9 @@ def load_config(
                 overlay = _strip_deployment_only_settings(overlay)
             data = _deep_merge(data, overlay)
 
+    if repo_overlay:
+        data = _deep_merge(data, _strip_deployment_only_settings(repo_overlay))
+
     if overrides:
         for key, value in overrides.items():
             _set_nested(data, key.split("."), value)
@@ -529,6 +539,49 @@ def load_config(
         return MiraConfig.model_validate(data)
     except Exception as e:
         raise ConfigError(f"Invalid configuration: {e}") from e
+
+
+async def fetch_repo_config_overlay(provider: Any, pr_info: Any) -> dict[str, Any]:
+    """Fetch the reviewed repo's `.mira.yaml`/`.mira.yml` at the PR head commit.
+
+    Uses the platform provider's `get_file_content`, so it works on any
+    platform that can read a file at a ref. The head sha is read deliberately
+    instead of the default branch: a PR may change its own review rules, and
+    PR review is the safeguard on that. Returns the parsed overlay for
+    `load_config(repo_overlay=...)`; never raises. A missing file, a fetch
+    error, malformed YAML or a schema-invalid file all yield `{}` (logged
+    where actionable), so the review proceeds on deployment config.
+
+    Precedence is unchanged: the overlay is stripped of deployment-only
+    settings by `load_config` and never overrides them.
+    """
+    sha = getattr(pr_info, "head_sha", "") or ""
+    where = f"{getattr(pr_info, 'owner', '?')}/{getattr(pr_info, 'repo', '?')}@{sha or '?'}"
+    if not sha:
+        logger.debug("Skipping repo config fetch for %s: no head sha", where)
+        return {}
+    for name in _DEFAULT_CONFIG_FILENAMES:
+        try:
+            raw = await provider.get_file_content(pr_info, name, sha)
+        except Exception as exc:  # noqa: BLE001 - must never fail a review
+            logger.warning("Could not fetch %s for %s: %s", name, where, exc)
+            continue
+        if not raw or not raw.strip():
+            continue
+        try:
+            parsed = yaml.safe_load(raw)
+            if parsed is None:
+                return {}
+            if not isinstance(parsed, dict):
+                raise ValueError("top level must be a mapping")
+            overlay = _strip_deployment_only_settings(dict(parsed))
+            MiraConfig.model_validate(overlay)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Ignoring invalid %s for %s: %s", name, where, exc)
+            return {}
+        logger.info("Applying %s from %s", name, where)
+        return overlay
+    return {}
 
 
 def _set_nested(d: dict[str, Any], keys: list[str], value: Any) -> None:

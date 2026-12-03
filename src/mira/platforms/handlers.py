@@ -12,10 +12,11 @@ from typing import Any
 
 from jinja2 import Environment, FileSystemLoader
 
-from mira.config import load_config
+from mira.config import fetch_repo_config_overlay, load_config
 from mira.core.engine import ReviewEngine
 from mira.core.review_status import tracker as review_tracker
 from mira.dashboard.models_config import llm_config_for
+from mira.exceptions import ConfigError
 from mira.index.store import IndexStore
 from mira.llm import create_llm
 from mira.llm.prompts.review import build_conversation_prompt
@@ -96,6 +97,24 @@ def _help_message(bot_name: str) -> str:
     )
 
 
+async def load_review_config(provider: Any, pr_url: str) -> Any:
+    """Load config for one review, including the repo's own `.mira.yaml`.
+
+    Fetches the file once, at the PR head commit, and layers it at the
+    per-repo level. Any failure falls back to the deployment config.
+    """
+    try:
+        pr_info = await provider.get_pr_info(pr_url)
+        overlay = await fetch_repo_config_overlay(provider, pr_info)
+        if overlay:
+            return load_config(repo_overlay=overlay)
+    except ConfigError as exc:
+        logger.warning("Ignoring repo config for %s: %s", pr_url, exc)
+    except Exception as exc:  # noqa: BLE001 - never fail a review on this
+        logger.warning("Repo config lookup failed for %s: %s", pr_url, exc)
+    return load_config()
+
+
 async def run_pr_review(
     provider: Any,
     owner: str,
@@ -121,7 +140,7 @@ async def run_pr_review(
         logger.info("Review already in progress for %s, skipping", pr_url)
         return
 
-    config = load_config()
+    config = await load_review_config(provider, pr_url)
     from mira.dashboard.models_config import llm_config_for
 
     llm = create_llm(llm_config_for("review", config.llm))
@@ -221,6 +240,9 @@ async def run_pr_command(
     if command not in {"review", "review_rest", "help", "ask"}:
         logger.warning("Command %r cannot run through run_pr_command", command)
         return
+
+    if command in {"review", "review_rest"}:
+        config = await load_review_config(provider, pr_url)
 
     from mira.dashboard.models_config import llm_config_for
 
